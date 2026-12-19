@@ -15,7 +15,9 @@ dependencies = [
     "rich>=13.7",
     "httpx>=0.27",
     "tenacity>=9.0",
-    "filelock>=3.16",
+    "filelock>=4.3.0",
+    # Keep the CA bundle used by both requests and httpx at a patched version.
+    "certifi>=2026.10.18",
 ]
 
 [project.optional-dependencies]
