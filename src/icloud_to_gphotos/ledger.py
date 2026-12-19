@@ -655,6 +655,32 @@ class Ledger:
         ).fetchall()
         return [_to_resource(row) for row in rows]
 
+    def retry_blocked(
+        self, *, asset_id: str | None = None, metadata_only: bool = False, dry_run: bool = False
+    ) -> int:
+        """Requeue exhausted resources only. Never discard a sibling's upload evidence."""
+        where = (
+            " WHERE state='failed' AND attempts >= ?"
+            " AND asset_id IN (SELECT asset_id FROM assets WHERE purged_at IS NULL)"
+        )
+        params: list[str | int] = [MAX_UPLOAD_ATTEMPTS]
+        if asset_id is not None:
+            where += " AND asset_id=?"
+            params.append(asset_id)
+        if metadata_only:
+            where += " AND instr(error, filename || ': metadata preservation not verified')=1"
+        with self.transaction():
+            if dry_run:
+                row = self._conn.execute("SELECT COUNT(*) FROM resources" + where, params)
+                return int(row.fetchone()[0])
+            count = self._conn.execute(
+                _RESET_RESOURCE_STATE + where, (_utcnow(), *params)
+            ).rowcount
+            if count:
+                # Invalidate incremental checkpoints even if a pending ID was lost.
+                self._conn.execute("DELETE FROM meta WHERE key='discovery_identity'")
+            return count
+
 
 def _to_resource(row: sqlite3.Row) -> ResourceRow:
     return ResourceRow(

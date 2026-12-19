@@ -440,6 +440,34 @@ def test_adjusted_video_requires_explicit_original_only_policy(make_pipeline, se
         assert asset.delete_calls == 0
 
 
+def test_edited_video_requires_its_own_full_render_confirmation(make_pipeline):
+    asset = FakePhotoAsset("trimmed", filename="clip.MOV", item_type="movie",
+                           adjustment_type="trim", edited_size=16)
+    fields = {
+        "resVidFullRes": {"value": {
+            "downloadURL": "https://cloudkit.invalid/trim", "size": len(DEFAULT_PAYLOAD)
+        }},
+        "resVidFullFileType": {"value": "public.mpeg-4"},
+        "resVidFullFingerprint": {"value": "trimmed-content"},
+    }
+    asset._master_record["fields"].update(fields)
+    pipe, _, uploader, ledger = make_pipeline([asset])
+    first = pipe.run("poster-and-master-only")
+    assert first.status == "partial" and asset.delete_calls == 0
+    assert ledger.get_resource(asset.id, "edited") is None
+
+    asset._asset_record["fields"].update(fields)
+    uploader.fail.add("clip_edited.MP4")
+    second = pipe.run("failed-render")
+    assert second.totals.failed == 1 and asset.delete_calls == 0
+    assert uploader.calls[-1] == {
+        "directory": "edited", "files": ["clip_edited.MP4"], "pair_live_photos": False,
+    }
+    uploader.fail.clear()
+    third = pipe.run("verified-render")
+    assert third.totals.uploaded == 1 and third.totals.purged_assets == 1
+
+
 def test_edited_asset_uploads_in_two_unpaired_passes(make_pipeline, settings: Settings) -> None:
     """The edited render shares a stem with its still, so it must be uploaded in
     a separate pass with pairing off or gotohp would treat them as a pair."""

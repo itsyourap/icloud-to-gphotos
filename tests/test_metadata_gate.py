@@ -112,6 +112,40 @@ def test_missing_exiftool_retains_heic_source(make_pipeline):
     assert result.totals.purged_assets == 0
 
 
+def test_changed_stream_after_repair_never_uploads_or_deletes(make_pipeline, monkeypatch):
+    asset = FakePhotoAsset("broken-mp4", filename="clip.mp4", item_type="movie")
+    pipe, _, uploader, ledger = make_pipeline([asset])
+    pipe.settings.backfill_metadata = True
+    pipe.exiftool = Path("fake-exiftool")
+    probes = iter([
+        {"FileType": "MP4", "Warning": "Truncated binary data"},
+        {"FileType": "MP4", "CreateDate": "2020:01:02 03:04:05"},
+    ])
+    monkeypatch.setattr(metadata, "probe_files", lambda b, paths: {str(paths[0]): next(probes)})
+    monkeypatch.setattr(metadata.shutil, "which", lambda name: "ffmpeg")
+    monkeypatch.setattr(metadata, "repair_trailing_atom", lambda path: "before")
+    monkeypatch.setattr(metadata, "stream_hashes", lambda path: "different")
+    monkeypatch.setattr(metadata, "_run_exiftool", lambda *a: subprocess.CompletedProcess([], 0))
+    result = pipe.run("changed-video")
+    assert result.totals.failed == 1 and not uploader.calls and not asset.delete_calls
+    assert "stream verification" in ledger.get_resource(asset.id, "original").error
+
+
+def test_unverified_renamed_jpeg_is_not_left_for_upload(make_pipeline, monkeypatch):
+    asset = FakePhotoAsset("jpeg-under-heic")
+    pipe, _, uploader, ledger = make_pipeline([asset])
+    pipe.settings.backfill_metadata = True
+    pipe.exiftool = Path("fake-exiftool")
+    monkeypatch.setattr(metadata, "probe_files", lambda b, paths: {
+        str(paths[0]): {"FileType": "JPEG"}
+    })
+    monkeypatch.setattr(metadata, "_run_exiftool", lambda *a: subprocess.CompletedProcess([], 0))
+    result = pipe.run("unverified-jpeg")
+    assert result.metadata[0]["extensions_corrected"] == 1
+    assert not uploader.calls and not asset.delete_calls
+    assert ledger.get_resource(asset.id, "original").state == "failed"
+
+
 def test_gps_timestamp_receipt_survives_restart_and_still_requires_verification(
     make_pipeline, monkeypatch,
 ):

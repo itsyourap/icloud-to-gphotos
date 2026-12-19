@@ -27,3 +27,25 @@ still attempt date repair but cannot authorize deletion without verification.
 Install ExifTool and rerun; exhausted resources require the normal retry recovery.
 Setting `I2G_BACKFILL_METADATA=false` explicitly opts out of this metadata gate.
 It does not bypass the other resource, album, age or Live Photo deletion checks.
+
+## Staging repairs
+
+- GIFs receive missing capture dates (with offset) and GPS through XMP, without
+  re-encoding frames. Verification checks the staged tags, not how Google Photos
+  chooses to display them.
+- If ExifTool identifies a `.HEIC` or `.HEIF` as JPEG, only the staged copy is
+  renamed `.JPG`. The ledger keeps the source identity across runs.
+- For MP4 truncation warnings, the only automatic repair encloses a small invalid
+  binary trailer after complete `ftyp`, `moov` and `mdat` boxes in a `free` box.
+  FFmpeg must be on PATH to compare every encoded stream before and after metadata
+  processing. No transcoding is performed. Damaged media boxes, Live Photo motion
+  components, unresolved warnings and stream mismatches are not eligible for repair
+  or deletion. `videos_repaired` counts only successful verifications.
+
+An edited movie also needs a separate full-size `CPLAsset.resVidFull` render
+under `both` or `edited`. A poster, master preview, missing video type or
+fingerprint, or a repeat of the original cannot satisfy that requirement.
+When no usable render is available the original can still be backed up, but the
+asset remains in iCloud. Resetting retries cannot manufacture a missing render.
+
+For previously exhausted attempts, see [retrying blocked resources](SETUP.md#troubleshooting).

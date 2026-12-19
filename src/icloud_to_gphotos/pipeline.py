@@ -572,13 +572,21 @@ class Pipeline:
                 for planned in batch.to_download:
                     for res in planned.resources:
                         path = resource_path(self._staging, res)
+                        if path in report.renamed:
+                            path = report.renamed[path]
+                            res.staged_filename = path.name
                         if not path.is_file():
                             continue
                         ok = str(path) in verified
                         self.ledger.mark_metadata_verified(planned.asset_id, res.key,
                             preservation_signature(planned, res, self._repair_epoch), ok)
                         if not ok:
+                            reason = next(
+                                (e for e in report.errors if e.startswith(f"{path.name}: ")), None
+                            )
                             message = f"{res.filename}: metadata preservation not verified"
+                            if reason:
+                                message += f" ({reason.removeprefix(f'{path.name}: ')})"
                             self.ledger.mark_failed(planned.asset_id, res.key, message)
                             result.errors.append(message)
                             result.totals.failed += 1

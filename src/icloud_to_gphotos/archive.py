@@ -32,7 +32,7 @@ def _hash(value: bytes) -> str:
 
 
 def _flush_directory(path: Path) -> None:
-    if os.name != 'nt':
+    if hasattr(os, 'O_DIRECTORY'):
         descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(descriptor)
@@ -121,7 +121,8 @@ class MetadataArchive:
                 (pending / 'manifest.json').write_bytes(manifest)
                 for path in pending.iterdir():
                     path.chmod(0o600)
-                    with path.open('rb') as stream:
+                    # Windows requires a writable handle for fsync.
+                    with path.open('r+b') as stream:
                         os.fsync(stream.fileno())
                 _flush_directory(pending)
                 # Both files become visible together; interrupted attempts remain .pending-*.

@@ -72,8 +72,9 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 # libimage-exiftool-perl is the exiftool package name on Debian/Ubuntu. Without
 # it, HEIC and video capture dates cannot be verified or repaired.
+# FFmpeg verifies that MP4 trailer repairs preserve every media stream.
 apt-get install -y -qq --no-install-recommends \
-    ca-certificates curl libimage-exiftool-perl
+    ca-certificates curl libimage-exiftool-perl ffmpeg
 
 command -v exiftool >/dev/null || die "exiftool did not install correctly."
 log "exiftool $(exiftool -ver)"

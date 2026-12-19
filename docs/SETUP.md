@@ -321,10 +321,18 @@ The run stopped early on purpose. Lower `I2G_BATCH_MAX_BYTES`, lower
 **Items stuck after repeated failures**
 `i2g status` lists them with the recorded error. They have exhausted their retry
 budget and are being skipped so they cannot stall the queue; their assets remain
-in iCloud. Investigate the error, then delete the ledger rows for those resources
-to have them retried:
+in iCloud. Fix the cause first, then preview and reset only the affected retries.
+For example, after a metadata fix:
 
 ```bash
-sqlite3 "$I2G_STATE_DIR/ledger.db" \
-  "DELETE FROM resources WHERE state = 'failed' AND attempts >= 5;"
+uv run i2g retry-blocked --metadata-only --dry-run
+uv run i2g retry-blocked --metadata-only
+uv run i2g run --no-delete
 ```
+
+Use `--asset-id <id>` for one asset, or `--all` to reset every exhausted
+resource in the selected source ledger. The retry command does not contact
+either cloud or remove resource rows. It preserves confirmed uploads and forces
+the next incremental discovery to recheck the library. A subsequent scheduled
+run uses the normal deletion policy. See [metadata verification](METADATA_VERIFICATION.md)
+for supported repairs and limitations.

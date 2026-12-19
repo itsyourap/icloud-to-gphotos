@@ -28,20 +28,26 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .assets import PlannedAsset, PlannedResource
+from .mp4 import repair_trailing_atom, stream_hashes
 
 LOGGER = logging.getLogger(__name__)
 
 IMAGE_SUFFIXES = {
-    ".jpg", ".jpeg", ".heic", ".heif", ".png", ".tif", ".tiff", ".dng",
+    ".jpg", ".jpeg", ".heic", ".heif", ".png", ".gif", ".tif", ".tiff", ".dng",
     ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".orf", ".pef", ".raf", ".rw2", ".arw",
 }
 VIDEO_SUFFIXES = {".mov", ".mp4", ".m4v"}
 
 #: Tags we read to decide whether anything needs backfilling.
 _PROBE_TAGS = (
+    "-FileType",
+    "-Error",
+    "-Warning",
     "-EXIF:DateTimeOriginal",
     "-EXIF:CreateDate",
     "-XMP:DateCreated",
+    "-XMP:CreateDate",
+    "-XMP:DateTimeOriginal",
     "-QuickTime:CreateDate",
     "-Keys:CreationDate",
     "-GPSLatitude",
@@ -65,12 +71,16 @@ class MetadataReport:
     errors: list[str] = field(default_factory=list)
     exiftool_available: bool = True
     verified_files: list[str] = field(default_factory=list)
+    renamed: dict[Path, Path] = field(default_factory=dict)
+    videos_repaired: int = 0
 
     def as_dict(self) -> dict[str, object]:
         """Serialise for the JSON run report."""
         return {
             "files_examined": self.files_examined,
             "files_verified": len(self.verified_files),
+            "extensions_corrected": len(self.renamed),
+            "videos_repaired": self.videos_repaired,
             "dates_written": self.dates_written,
             "gps_written": self.gps_written,
             "mtimes_set": self.mtimes_set,
@@ -187,6 +197,10 @@ def _date_args(path: Path, when: datetime) -> list[str]:
     stamp = _exif_datetime(when)
     offset = _exif_offset(when)
 
+    if suffix == ".gif":
+        # GIF supports XMP application extensions, not EXIF IFDs.
+        return [f"-XMP:DateCreated={stamp}{offset}"]
+
     if suffix in VIDEO_SUFFIXES:
         # QuickTime date atoms are defined as UTC by the spec, while
         # Keys:CreationDate is the offset-bearing tag Apple writes and Google
@@ -232,6 +246,15 @@ def _gps_args(path: Path, location: dict[str, object]) -> list[str]:
     latitude = float(location["latitude"])  # type: ignore[arg-type]
     longitude = float(location["longitude"])  # type: ignore[arg-type]
     altitude = location.get("altitude")
+
+    if path.suffix.lower() == ".gif":
+        gps = [f"-XMP-exif:GPSLatitude={latitude}", f"-XMP-exif:GPSLongitude={longitude}"]
+        if isinstance(altitude, (int, float)):
+            gps.extend([
+                f"-XMP-exif:GPSAltitude={abs(altitude)}",
+                f"-XMP-exif:GPSAltitudeRef#={int(altitude < 0)}",
+            ])
+        return gps
 
     if path.suffix.lower() in VIDEO_SUFFIXES:
         coords = iso6709(
@@ -298,6 +321,7 @@ def backfill_batch(
     write_blocks: list[list[str]] = []
     requested: dict[str, tuple[bool, bool]] = {}
     supported: list[tuple[PlannedAsset, Path]] = []
+    repaired: dict[Path, str] = {}
 
     for planned, path in items:
         suffix = path.suffix.lower()
@@ -308,9 +332,31 @@ def backfill_batch(
         if tags is None or tags.get("Error"):
             report.errors.append(f"{path.name}: metadata probe did not return readable tags")
             continue
-        supported.append((planned, path))
+        if suffix in {".heic", ".heif"} and tags.get("FileType") == "JPEG":
+            corrected = path.with_suffix(".JPG")
+            if corrected.exists():
+                report.errors.append(f"{path.name}: corrected JPEG path already exists")
+                continue
+            try:
+                path.rename(corrected)
+            except OSError:
+                report.errors.append(f"{path.name}: could not correct JPEG extension")
+                continue
+            report.renamed[path] = corrected
+            path = corrected
         needs_date = not _has_date(tags, _date_keys(path))
         needs_gps = bool(planned.location) and not _has_gps(tags)
+        if suffix == ".mp4" and "truncated" in str(tags.get("Warning", "")).lower():
+            if not shutil.which("ffmpeg"):
+                report.errors.append(f"{path.name}: FFmpeg is required to verify MP4 repair")
+                continue
+            standalone = tags.get("FileType") == "MP4" and not planned.is_live_photo
+            hashes = repair_trailing_atom(path) if standalone else None
+            if not hashes:
+                report.errors.append(f"{path.name}: cannot safely repair truncated MP4")
+                continue
+            repaired[path] = hashes
+        supported.append((planned, path))
         requested[str(path)] = (needs_date, needs_gps)
         args = _date_args(path, planned.local_date) if needs_date else []
         if needs_gps:
@@ -325,16 +371,22 @@ def backfill_batch(
             message = f"exiftool write pass returned {result.returncode}"
             LOGGER.warning(message)
             report.errors.append(message)
+    if write_blocks or repaired or report.renamed:
         # Exit status alone cannot prove a tag was written (some failures warn).
         observed = probe_files(exiftool, [path for _, path in supported])
 
     for planned, path in supported:
         tags = observed.get(str(path), {})
-        if (tags.get("Error") or not _has_date(tags, _date_keys(path))
+        if path in repaired and (
+            tags.get("Warning") or stream_hashes(path) != repaired[path]
+        ):
+            report.errors.append(f"{path.name}: MP4 repair failed stream verification")
+        elif (tags.get("Error") or not _has_date(tags, _date_keys(path))
                 or (planned.location and not _has_gps(tags))):
             report.errors.append(f"{path.name}: required date/GPS metadata was not verified")
         else:
             report.verified_files.append(str(path))
+            report.videos_repaired += int(path in repaired)
             date, gps = requested[str(path)]
             report.dates_written += int(date)
             report.gps_written += int(gps)

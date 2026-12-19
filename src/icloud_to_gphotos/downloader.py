@@ -161,7 +161,7 @@ def _stream_to_disk(
 
 def resource_path(staging_dirs: dict[str, Path], resource: PlannedResource) -> Path:
     """Resolve the on-disk path for a planned resource."""
-    return staging_dirs[resource.staging_root] / resource.filename
+    return staging_dirs[resource.staging_root] / (resource.staged_filename or resource.filename)
 
 
 def download_asset(

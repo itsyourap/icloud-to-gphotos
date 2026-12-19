@@ -421,6 +421,34 @@ def _run_locked(settings: Settings, run_id: str, dry_run: bool, log_file: Path |
     raise typer.Exit(EXIT_FAILED if failed else EXIT_OK)
 
 
+@app.command("retry-blocked")
+def retry_blocked(
+    asset_id: Annotated[str | None, typer.Option(help="Limit to one iCloud asset ID.")] = None,
+    metadata_only: Annotated[bool, typer.Option(help="Only metadata failures.")] = False,
+    all_blocked: Annotated[bool, typer.Option("--all", help="All exhausted resources.")] = False,
+    dry_run: Annotated[bool, typer.Option(help="Count matches without resetting retries.")] = False,
+) -> None:
+    """Reset selected retry counters for the next run without contacting either cloud."""
+    if all_blocked and (asset_id is not None or metadata_only):
+        raise typer.BadParameter("--all cannot be combined with filters.")
+    if not (all_blocked or asset_id or metadata_only):
+        raise typer.BadParameter("Specify --asset-id, --metadata-only or --all.")
+    settings = _settings()
+    try:
+        with migration_lock(settings):
+            if not settings.ledger_path.is_file():
+                raise typer.BadParameter("No migration ledger exists for this source.")
+            with Ledger(settings.ledger_path) as ledger:
+                count = ledger.retry_blocked(
+                    asset_id=asset_id, metadata_only=metadata_only, dry_run=dry_run
+                )
+    except MigrationBusy as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(EXIT_FAILED) from exc
+    action = "Would requeue" if dry_run else "Requeued"
+    typer.echo(f"{action} {count} blocked resource(s) for the next run.")
+
+
 @app.command()
 def status() -> None:
     """Show ledger progress, session health, and recent runs."""

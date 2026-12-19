@@ -48,6 +48,42 @@ def test_help_lists_every_command() -> None:
         assert command in result.output
 
 
+def test_retry_blocked_only_resets_selected_exhausted_rows(wired):
+    from icloud_to_gphotos.ledger import MAX_UPLOAD_ATTEMPTS
+
+    from .test_ledger import _add_asset, _add_resource
+
+    with Ledger(wired.ledger_path) as ledger:
+        identity = ledger.discovery_identity()
+        _add_asset(ledger, "mixed")
+        for key in ("original", "edited", "alternative", "original_video"):
+            _add_resource(ledger, "mixed", key, f"{key}.gif")
+        ledger.mark_uploaded("mixed", "edited", "saved")
+        ledger.mark_failed("mixed", "alternative", "download failed")
+        for _ in range(MAX_UPLOAD_ATTEMPTS):
+            ledger.mark_failed(
+                "mixed", "original", "original.gif: metadata preservation not verified"
+            )
+            ledger.mark_failed("mixed", "original_video", "upload failed")
+    assert runner.invoke(app, ["retry-blocked"]).exit_code != 0
+    preview = runner.invoke(app, ["retry-blocked", "--metadata-only", "--dry-run"])
+    assert preview.exit_code == 0 and "Would requeue 1" in preview.output
+    with Ledger(wired.ledger_path) as ledger:
+        assert len(ledger.blocked_resources()) == 2 and ledger.discovery_identity() == identity
+    result = runner.invoke(app, ["retry-blocked", "--metadata-only"])
+    assert result.exit_code == 0 and "Requeued 1" in result.output
+    with Ledger(wired.ledger_path) as ledger:
+        assert ledger.discovery_identity() != identity
+        row = ledger.get_resource("mixed", "original")
+        assert row.state == "pending" and row.attempts == 0 and row.error is None
+        assert ledger.get_resource("mixed", "edited").media_key == "saved"
+        assert ledger.get_resource("mixed", "alternative").attempts == 1
+        assert ledger.get_resource("mixed", "original_video").is_exhausted
+        assert not ledger.asset_ready_to_purge("mixed")
+    assert "Requeued 0" in runner.invoke(app, ["retry-blocked", "--asset-id", "other"]).output
+    assert "Requeued 1" in runner.invoke(app, ["retry-blocked", "--asset-id", "mixed"]).output
+
+
 def test_missing_configuration_exits_with_the_config_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

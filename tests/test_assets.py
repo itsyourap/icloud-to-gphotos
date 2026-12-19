@@ -87,6 +87,28 @@ def test_movie_poster_does_not_replace_the_original_in_edited_only_mode(settings
     assert _keys(plan_asset(asset, settings, "CLIP")) == ["original"]
 
 
+@pytest.mark.parametrize("bad_field, value", [
+    ("resVidFullFingerprint", None),
+    ("resVidFullFingerprint", "sum-original"),
+    ("resVidFullFileType", "public.jpeg"),
+    ("resVidFullFileType", None),
+    ("resVidFullRes", {"downloadURL": None, "size": 16}),
+])
+def test_edited_video_rejects_ambiguous_render(settings, bad_field, value):
+    settings.edited_policy = "edited"
+    asset = FakePhotoAsset("movie", filename="clip.mov", item_type="movie", adjustment_type="trim")
+    fields = asset._asset_record["fields"]
+    fields.update({
+        "resVidFullFingerprint": {"value": "trimmed"},
+        "resVidFullFileType": {"value": "com.apple.quicktime-movie"},
+        "resVidFullRes": {"value": {"downloadURL": "https://cloudkit.invalid/trim", "size": 16}},
+    })
+    assert _names(plan_asset(asset, settings, "clip")) == ["clip_edited.MOV"]
+    fields[bad_field] = {"value": value}
+    planned = plan_asset(asset, settings, "clip")
+    assert _keys(planned) == ["original"] and planned.preservation_errors
+
+
 def test_edited_photo_with_both_policy_plans_original_and_render(settings: Settings) -> None:
     settings.edited_policy = "both"
     asset = FakePhotoAsset("a1", adjustment_type="crop", edited_size=2048)

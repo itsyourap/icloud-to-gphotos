@@ -81,6 +81,54 @@ def test_exiftool_is_discovered() -> None:
     assert find_exiftool(None) is not None
 
 
+def test_animated_gif_round_trips_xmp_without_changing_frames(settings, tmp_path):
+    media = tmp_path / "animated.gif"
+    header = bytes.fromhex("474946383961 01000100 800000 000000 ffffff")
+    frame = bytes.fromhex("21f9040005000000 2c000000000100010000 0202")
+    frames = frame + b"\x44\x01\x00" + frame + b"\x4c\x01\x00"
+    media.write_bytes(header + frames + b";")
+    planned = _planned(settings, media.name, location=encode_location(-33.5, -70.25, -2.0))
+    tool = find_exiftool(None)
+    report = backfill_batch([(planned, media)], exiftool=tool)
+    assert report.verified_files == [str(media)], report.errors
+    assert report.dates_written == report.gps_written == 1
+    # ExifTool inserts the XMP extension between the first control and image blocks.
+    updated = media.read_bytes()
+    assert updated.startswith(header + frame[:8])
+    assert updated.endswith(frames[8:] + b";")
+    tags = probe_files(tool, [media])[str(media)]
+    assert tags["DateCreated"] == "2024:07:09 18:20:27+05:30"
+    assert float(tags["GPSLatitude"]) == pytest.approx(-33.5)
+    assert float(tags["GPSLongitude"]) == pytest.approx(-70.25)
+    again = backfill_batch([(planned, media)], exiftool=tool)
+    assert again.dates_written == again.gps_written == 0
+
+
+def test_mislabeled_jpeg_uses_corrected_path_and_stable_receipt(
+    make_pipeline, tmp_path,  # noqa: F811
+):
+    media = tmp_path / "photo.HEIC"
+    _minimal_jpeg(media)
+    payload = media.read_bytes()
+    original = make_resource("original", media.name, size=len(payload))
+    asset = FakePhotoAsset(
+        "jpeg", filename=media.name, resources={"original": original},
+        service=FakeService(FakeSession({original.url: payload})),
+    )
+    pipe, _, uploader, ledger = make_pipeline([asset])
+    pipe.settings.backfill_metadata = True
+    pipe.settings.delete_from_icloud = False
+    pipe.exiftool = find_exiftool(None)
+    first = pipe.run("correct")
+    assert first.status == "ok", first.errors
+    assert first.metadata[0]["extensions_corrected"] == 1
+    assert uploader.calls[0]["files"] == ["photo.JPG"]
+    assert ledger.get_resource(asset.id, "original").filename == "photo.HEIC"
+    pipe.settings.delete_from_icloud = True
+    second = pipe.run("reuse")
+    assert second.totals.downloaded == 0 and second.totals.purged_assets == 1
+
+
 def test_writes_and_reads_back_a_capture_date_on_a_real_jpeg(
     settings: Settings, tmp_path: Path
 ) -> None:
@@ -314,6 +362,36 @@ def _read_video_tags(exiftool: Path, media: Path) -> dict[str, str]:
     )
     entry = json.loads(result.stdout)[0]
     return {key.split(":")[-1]: value for key, value in entry.items() if key != "SourceFile"}
+
+
+@needs_ffmpeg
+def test_mp4_with_binary_trailer_is_repaired_and_verified(settings, tmp_path):
+    from icloud_to_gphotos.mp4 import stream_hashes
+
+    media = tmp_path / "clip.mp4"
+    _tiny_mp4(media)
+    expected = stream_hashes(media)
+    assert expected
+    with media.open("ab") as file:
+        file.write(struct.pack(">I4s", 4096, b"\x18\x10\x00\x00") + b"junk")
+    planned = _planned(settings, media.name, item_type="movie")
+    report = backfill_batch([(planned, media)], exiftool=find_exiftool(None))
+    assert report.videos_repaired == 1, report.errors
+    assert report.dates_written == 1 and report.verified_files == [str(media)]
+    assert stream_hashes(media) == expected
+
+
+@needs_ffmpeg
+def test_truncated_media_atom_is_not_treated_as_junk(settings, tmp_path):
+    media = tmp_path / "damaged.mp4"
+    _tiny_mp4(media)
+    with media.open("ab") as file:
+        file.write(struct.pack(">I4s", 4096, b"mdat") + b"incomplete")
+    before = media.read_bytes()
+    planned = _planned(settings, media.name, item_type="movie")
+    report = backfill_batch([(planned, media)], exiftool=find_exiftool(None))
+    assert not report.verified_files and report.errors
+    assert media.read_bytes() == before
 
 
 @needs_ffmpeg

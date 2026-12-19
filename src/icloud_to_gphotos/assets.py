@@ -30,6 +30,7 @@ LOGGER = logging.getLogger(__name__)
 
 #: CloudKit field prefix holding the rendered version of an edited photo.
 EDITED_PREFIX = "resJPEGFull"
+EDITED_VIDEO_PREFIX = "resVidFull"
 
 #: Staging subtree each resource belongs to. Edited renders are uploaded in a
 #: separate gotohp pass without Live Photo pairing, because they share a stem
@@ -47,6 +48,8 @@ class PlannedResource:
     resource: PhotoResource
     filename: str
     staging_root: StagingRoot
+    # A confirmed format mismatch can change the upload path, never source identity.
+    staged_filename: str | None = None
 
     @property
     def size(self) -> int | None:
@@ -134,6 +137,10 @@ def has_adjustments(asset: PhotoAsset) -> bool:
     return (
         _field(asset, "adjustmentType") is not None
         or record_field_value(asset._asset_record, f"{EDITED_PREFIX}Res") is not None
+        or (
+            asset.item_type == "movie"
+            and record_field_value(asset._asset_record, f"{EDITED_VIDEO_PREFIX}Res") is not None
+        )
     )
 
 
@@ -142,18 +149,34 @@ def build_edited_resource(asset: PhotoAsset) -> PhotoResource | None:
 
     The upstream helper's ``master_record`` parameter is just the record to
     read. Keep the token, type, fingerprint and dimensions from the same record.
-    Despite the prefix, a render can be HEIC/HEIF; use its declared file type,
-    defaulting to JPEG only when that field is missing.
+    Stills can be HEIC/HEIF despite the JPEG prefix. Only a still can default
+    to JPEG; a movie needs an explicitly typed full-size video resource.
     """
-    return build_photo_resource(
+    video = asset.item_type == "movie"
+    render = build_photo_resource(
         key="edited",
-        prefix=EDITED_PREFIX,
+        prefix=EDITED_VIDEO_PREFIX if video else EDITED_PREFIX,
         master_record=asset._asset_record,  # noqa: SLF001
-        filename=str(PurePosixPath(asset.filename).with_suffix(".JPG")),
+        filename=str(PurePosixPath(asset.filename).with_suffix(".MOV" if video else ".JPG")),
         item_type_extensions=PhotoAsset.FILE_TYPE_EXTENSIONS,
         is_live_photo=False,
         item_type_lookup=PhotoAsset.ITEM_TYPES,
     )
+    if video and render is not None:
+        # Never accept a poster, proxy, or repeat of the original as proof of a trim.
+        original = asset.resources.get("original")
+        if (
+            PhotoAsset.ITEM_TYPES.get(render.type or "") != "movie"
+            or not render.checksum
+            or render.size is None
+            or render.size <= 0
+            or (
+                original is not None
+                and (render.checksum == original.checksum or render.url == original.url)
+            )
+        ):
+            return None
+    return render
 
 
 def local_capture_time(asset: PhotoAsset) -> datetime:
@@ -203,9 +226,7 @@ def plan_asset(asset: PhotoAsset, settings: Settings, stem: str) -> PlannedAsset
     adjusted = has_adjustments(asset)
     # Keep the original as a fallback download, but do not call an adjusted
     # photo fully preserved (or deletable) when its current render is absent.
-    edited_available = (
-        item_type != "movie" and adjusted and edited_render is not None and bool(edited_render.url)
-    )
+    edited_available = edited_render is not None and bool(edited_render.url)
     preservation_errors = []
     if (
         item_type != "movie" and adjusted and not edited_available
@@ -274,29 +295,22 @@ def plan_asset(asset: PhotoAsset, settings: Settings, stem: str) -> PlannedAsset
                 )
             )
 
-        if edited_available and settings.edited_policy in ("both", "edited"):
-            assert edited_render is not None
-            planned.append(
-                PlannedResource(
-                    key="edited",
-                    resource=edited_render,
-                    filename=f"{stem}_edited{_extension(edited_render, '.JPG')}",
-                    staging_root="edited",
-                )
+    elif adjusted and not edited_available and settings.edited_policy != "original":
+        preservation_errors.append(
+            "No distinct full-size edited video is available; keeping the iCloud asset "
+            "to preserve trims or effects."
+        )
+
+    if edited_available and settings.edited_policy in ("both", "edited"):
+        assert edited_render is not None
+        suffix = _extension(edited_render, ".MOV" if item_type == "movie" else ".JPG")
+        planned.append(
+            PlannedResource(
+                key="edited",
+                resource=edited_render,
+                filename=f"{stem}_edited{suffix}",
+                staging_root="edited",
             )
-    elif adjusted:
-        # Current video adjustments are not materialized by this planner.
-        # Back up the original, but do not claim that trims/effects survived.
-        if settings.edited_policy != "original":
-            preservation_errors.append(
-                "Adjusted video rendering is not supported; keeping the iCloud asset "
-                "to preserve trims or effects. Select original-only policy explicitly "
-                "only if the unedited original is sufficient."
-            )
-        LOGGER.info(
-            "Video %s (%s) has iCloud adjustments; uploading the unedited original.",
-            asset.id,
-            asset.filename,
         )
 
     if not planned:
